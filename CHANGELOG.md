@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.0.0-web.5]
+
+### Added
+
+- `packable` in a directory sidecar: `true` packs the images in that directory and its nested directories into the directory's own spritesheets while the rest of the input uploads normally, and `false` takes a directory out of an outer directory's or the input's packing. The nearest sidecar that sets it wins. Web assets in a packed directory stay plain asset ids
+- `name` in a directory sidecar now names everything below it on Roblox: the path up to and including that directory is replaced by the name, so with `name = "UI"` on a directory `Interface/Icons`, `Interface/Icons/Shop.png` uploads as `UI/Shop`. The nearest renamed directory wins, an asset's own `name` still wins over directories, and `name = ""` drops the path up to the directory. Only the display name changes: codegen keys and lockfile keys are the same, so nothing is re-uploaded
+- `sync` warns before uploading an asset whose display name is over Roblox's 50 characters, which would otherwise fail the upload and cancel the rest of the run
+
+### Changed
+
+- Images (and rasterized SVGs, spritesheets and DPI variants) now upload with the `Image` asset type instead of `Decal`, so the id tungsten returns is the image itself rather than a decal wrapping it. Set `type = "Decal"` on the input or in a sidecar to keep uploading decals. Images already in `tungsten.lock` keep their ids and are not uploaded again
+- A directory packed through its sidecar numbers its spritesheets under the directory's `name`, or its path when it has none (`UI/Icons_001`). An input's base directory still defaults to `tungsten_<input>`
+- `name` on the input's base directory sidecar used to be only a spritesheet prefix. It now also prefixes the display name of every asset in the input that is uploaded on its own
+
+### Fixed
+
+- An input that matched both images and other files (audio, models, animations) wrote its module twice, so only the image entries survived. Every input now writes one module with all of its entries
+
 ## [4.0.0-web.4]
 
 ### Fixed
