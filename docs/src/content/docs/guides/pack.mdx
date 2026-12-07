@@ -22,7 +22,18 @@ output_path = "src/images.luau"
 packable = true
 ```
 
-This only works with `tungsten.toml`, there is no `packable` property for `.tmeta` (we will get into that soon).
+### Packing a single directory
+
+To pack only part of an input, set `packable` in a directory's `.tmeta` sidecar instead. The images in that directory and its nested directories are packed into the directory's own spritesheets, and the rest of the input uploads normally:
+
+```toml title="assets/images/icons.tmeta"
+packable = true
+```
+
+- The nearest sidecar that sets `packable` decides, so `packable = false` takes a nested directory out again. It also takes a directory out of an input that has `packable = true`.
+- Every directory that turns packing on gets its own sheets, named after the directory's `name` (`Icons_001`) or its path when it has none.
+- `uniform_cells`, `cell_size` and `cell_fit` still come from the input.
+- The generated module then mixes both shapes: packed images are sprite tables, and everything else is an asset id string. That includes web assets declared inside a packed directory, since there is no local file to pack.
 
 Once you sync, your codegen will return something like this:
 

@@ -1,15 +1,13 @@
 //! Raw (non-image) asset processing: audio transcode/normalize and model passthrough.
 
-use std::collections::HashMap;
 use std::path::PathBuf;
 
 use anyhow::Result;
 use bytes::Bytes;
 use rayon::prelude::*;
-use relative_path::RelativePathBuf;
 
 use crate::core::assets::asset::{
-    self, AssetKind, AssetMeta, AudioFormat, WebAsset, is_animation_file, stem_name,
+    self, AssetKind, AssetMeta, AudioFormat, is_animation_file, stem_name,
 };
 use crate::core::assets::audio::transcode::{ResolvedAudioOptions, transcode_to_ogg};
 use crate::core::assets::img::compress::{CompressOptions, compress_image};
@@ -19,7 +17,6 @@ use crate::core::postsync::lockfile::{hash_bytes, hash_parts};
 use crate::log;
 use crate::utils::logger::{clear_progress_line, progress};
 
-use super::codegen_write::{seed_web_assets, write_codegen};
 use super::dispatch::{
     DispatchPhase, PendingAsset, SyncContext, collect_upload_results, dispatch_asset,
 };
@@ -275,19 +272,9 @@ pub async fn process_raw(
     paths: Vec<PathBuf>,
     compress_options: Option<&CompressOptions>,
     audio_options: Option<&ResolvedAudioOptions>,
-    web_assets: &HashMap<RelativePathBuf, WebAsset>,
+    codegen_entries: &mut Vec<CodegenEntry>,
 ) -> u32 {
     let base_path = ctx.base_path;
-
-    // Seed web assets into codegen entries first
-    let mut codegen_entries: Vec<CodegenEntry> = Vec::new();
-    seed_web_assets(
-        web_assets,
-        base_path,
-        ctx.codegen.strip_extension,
-        ctx.codegen.strip_whitespace,
-        &mut codegen_entries,
-    );
 
     // Phase 1: read and classify files in parallel (no expensive work yet).
     // Paths are read here so the lockfile lookup below can short-circuit
@@ -499,13 +486,12 @@ pub async fn process_raw(
                     studio_needs_upload,
                 },
                 &mut phase,
-                &mut codegen_entries,
+                codegen_entries,
             );
         }
-        collect_upload_results(&mut phase, &mut codegen_entries).await;
+        collect_upload_results(&mut phase, codegen_entries).await;
     }
 
-    write_codegen(ctx, codegen_entries);
     ctx.errors
 }
 

@@ -24,10 +24,11 @@ Any sidecar can also use a `.tmeta.toml` extension instead, such as `logo.png.tm
 
 | Field | Type | Description |
 | ----- | ---- | ----------- |
-| `name` | `string` | Overrides the display name sent to Roblox. For packed assets, a directory's name can be used as the generated spritesheet prefix. |
+| `name` | `string` | Overrides the display name sent to Roblox. On a directory, it replaces the path up to and including that directory in the display name of everything below it, and is the prefix of the directory's spritesheets. |
 | `description` | `string` | Overrides the description sent to Roblox. |
 | `type` | `string` | Overrides the asset type sent to Roblox. The value `"auto"` derives the type from the file kind. For `.rbxm` and `.rbxmx` files, `"animation"` or `"model"` pins the type without parsing the DOM. This takes precedence over the input-level `type`. |
 | `svg_scale` | `number` | Overrides the SVG rasterization scale for this asset or directory. The default is `1.0`; the minimum is `0.01`. |
+| `packable` | `boolean` | Directory sidecars only. `true` packs the images in the directory and its nested directories into the directory's own spritesheets; `false` takes them out of an outer directory's or the input's packing. |
 | `[web]` | `table` | Directory sidecars only. Maps paths relative to the directory to existing Roblox asset IDs, like [`[inputs.<name>.web]`](/tungsten/reference/configuration). |
 
 ## Examples
@@ -58,7 +59,28 @@ name = "UIIcons"
 description = "Icons for the user interface."
 ```
 
-When the input uses `packable = true`, generated spritesheets use the directory name as a prefix, such as `UIIcons_001` and `UIIcons_002`.
+Assets below the directory are named after it on Roblox: `shop.png` uploads as `UIIcons/shop` instead of `icons/shop`. When the directory is packed, its spritesheets use the name as a prefix, such as `UIIcons_001` and `UIIcons_002`.
+
+### Directory Names
+
+By default an asset's display name is its path inside the input without the extension, such as `ui/windows/generic_window/title_bar/close`. Roblox rejects display names over 50 characters, so a directory's `name` can shorten everything below it. It replaces the path up to and including that directory:
+
+```toml title="assets/ui/windows/generic_window.tmeta"
+name = "Window"
+```
+
+- `assets/ui/windows/generic_window/title_bar/close.png` uploads as `Window/title_bar/close`.
+- The nearest renamed directory wins, and an asset's own `name` wins over every directory.
+- `name = ""` drops the path up to the directory without adding anything, giving `title_bar/close`.
+- Only the name on Roblox changes. Keys in the generated module stay the same, and assets that are already uploaded are not uploaded again.
+
+### Packing
+
+Set `packable` on a directory to pack only the images below it. See [Spritesheet Packing](/tungsten/guides/pack/).
+
+```toml title="assets/icons.tmeta"
+packable = true
+```
 
 ### SVG Scale
 

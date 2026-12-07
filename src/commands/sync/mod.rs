@@ -11,7 +11,7 @@ pub mod raw;
 
 use std::collections::HashSet;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
@@ -20,12 +20,12 @@ use crate::api::sync::debug::DebugSync;
 use crate::api::sync::roblox::{Creator, GroupCreator, UserCreator};
 use crate::api::sync::studio::StudioSync;
 use crate::api::upload::RobloxClient;
-use crate::core::assets::asset::{self, stem_name};
+use crate::core::assets::asset::{self, AssetMeta, stem_name};
 use crate::core::assets::img::pack;
 use crate::core::postsync::codegen::parse_dpi_suffix;
 use crate::core::postsync::lockfile::Lockfile;
 use crate::log;
-use crate::utils::config::Config;
+use crate::utils::config::{Config, InputConfig};
 use crate::utils::env::resolve_api_key;
 use crate::utils::logger::{clear_progress_line, progress};
 
@@ -33,7 +33,7 @@ use codegen_write::{seed_web_assets, source_extensions, write_codegen};
 use dispatch::{ResolvedCodegen, SyncContext};
 use individual::process_individual;
 use packed::process_packed;
-use paths::{collect_paths, collect_web_assets, glob_base, load_input_meta};
+use paths::{collect_paths, collect_web_assets, glob_base, group_packed_images, load_input_meta};
 use raw::process_raw;
 
 // Target
@@ -56,6 +56,109 @@ fn resolve_asset_type_override(asset_type: Option<&str>) -> Option<&str> {
         Some(s) => Some(s),
         None => None,
     }
+}
+
+/// The input's uniform-cell packing options, or `None` for bin-packing.
+fn resolve_uniform_options(input: &InputConfig) -> Result<Option<pack::UniformOptions>> {
+    if !input.resolved_uniform_cells() {
+        return Ok(None);
+    }
+    Ok(Some(pack::UniformOptions {
+        cell_size: input.cell_size.map(|c| c.dims()),
+        fit: pack::CellFit::parse(input.resolved_cell_fit())?,
+    }))
+}
+
+fn split_svg_paths(paths: Vec<PathBuf>) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    paths.into_iter().partition(|p| {
+        p.extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("svg"))
+    })
+}
+
+/// The name a pack group's spritesheets are numbered under (`<base>_001`):
+/// the root directory's own `name`, else `tungsten_<input>` for the input's
+/// base directory and the directory's display path for any other.
+fn sheet_base_name(root: &Path, base_path: &str, input_name: &str, meta: &AssetMeta) -> String {
+    if let Some(name) = meta.name.as_deref().filter(|name| !name.is_empty()) {
+        return name.to_string();
+    }
+    if root == Path::new(base_path) {
+        return format!("tungsten_{}", input_name);
+    }
+    let relative = paths::relative_path(root, base_path);
+    asset::directory_display_name(&relative, base_path).unwrap_or(relative)
+}
+
+/// Decodes one pack group's images: SVGs are rasterized, rasters opened.
+async fn load_pack_images(
+    paths: Vec<PathBuf>,
+    base_path: &str,
+    svg_scale: Option<f32>,
+    input_name: &str,
+) -> Result<Vec<pack::InputImage>> {
+    let (svg_paths, raster_paths) = split_svg_paths(paths);
+
+    // Rasterize SVGs in parallel (offloaded to blocking pool).
+    let svg_images: Vec<pack::InputImage> = {
+        let base = base_path.to_string();
+        // Shared `.tmeta` read cache so each directory's metadata file is
+        // parsed once instead of once per SVG.
+        let svg_scale_cache = std::sync::Arc::new(asset::new_svg_scale_cache());
+
+        tokio::task::spawn_blocking(move || {
+            use rayon::prelude::*;
+            let svg_total = svg_paths.len();
+            let counter = std::sync::atomic::AtomicUsize::new(0);
+            svg_paths
+                .par_iter()
+                .filter_map(|path| {
+                    let data = std::fs::read(path).ok()?;
+                    let rel = path.strip_prefix(&base).unwrap_or(path).to_string_lossy();
+                    let name = stem_name(&rel);
+                    // Compute effective SVG scale (reads .tmeta files)
+                    let dpi_factor = parse_dpi_suffix(&name).unwrap_or(1) as f32;
+                    let scale = asset::effective_svg_scale_for_path(
+                        path,
+                        &base,
+                        svg_scale,
+                        &svg_scale_cache,
+                    ) * dpi_factor;
+                    // Rasterize straight to RGBA, skipping a PNG roundtrip.
+                    let image = crate::core::assets::img::convert::svg_to_rgba(&data, scale)
+                        .map_err(|e| {
+                            clear_progress_line();
+                            log!(warn, "Failed to rasterize \"{}\": {}", path.display(), e);
+                            e
+                        })
+                        .ok()?;
+                    let done = counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                    progress("Rasterizing", done, svg_total, &name);
+                    Some(pack::InputImage {
+                        name: name.to_string(),
+                        image,
+                        source_hash: crate::core::postsync::lockfile::hash_bytes(&data),
+                    })
+                })
+                .collect()
+        })
+        .await
+        .expect("spawn_blocking panicked")
+    };
+    crate::utils::trace::mark(&format!(
+        "svg rasterized for input \"{}\" ({} images)",
+        input_name,
+        svg_images.len()
+    ));
+
+    let base_path_owned = base_path.to_string();
+    let mut images =
+        tokio::task::spawn_blocking(move || pack::load_images(raster_paths, &base_path_owned))
+            .await
+            .expect("spawn_blocking panicked")?;
+    images.extend(svg_images);
+    Ok(images)
 }
 
 // Entry point
@@ -252,207 +355,139 @@ pub async fn run(
                     .unwrap_or(false)
         });
 
+        let asset_type_override =
+            resolve_asset_type_override(input.asset_type.as_deref()).map(|s| s.to_string());
+        let mut ctx = SyncContext::new(
+            input_name,
+            &base_path,
+            &input.output_path,
+            target,
+            dry_run,
+            &creator,
+            &client,
+            &studio_sync,
+            &debug_sync,
+            &mut lockfile,
+            &mut studio_expected_files,
+            max_concurrent_uploads,
+            codegen.clone(),
+            asset_type_override,
+        );
+        ctx.source_exts = source_exts;
+
+        // Every processor appends to one list, so an input that mixes audio,
+        // plain images and packed directories still writes a single module.
+        let mut codegen_entries = Vec::new();
+        seed_web_assets(
+            &web,
+            &base_path,
+            codegen.strip_extension,
+            codegen.strip_whitespace,
+            &mut codegen_entries,
+        );
+        // A pack group that can't be loaded keeps the previous module, rather
+        // than writing one without its sprites.
+        let mut module_complete = true;
+
         // Non-image assets (audio, models)
         if !other_paths.is_empty() {
-            let asset_type_override =
-                resolve_asset_type_override(input.asset_type.as_deref()).map(|s| s.to_string());
-            let mut ctx = SyncContext::new(
-                input_name,
-                &base_path,
-                &input.output_path,
-                target,
-                dry_run,
-                &creator,
-                &client,
-                &studio_sync,
-                &debug_sync,
-                &mut lockfile,
-                &mut studio_expected_files,
-                max_concurrent_uploads,
-                codegen.clone(),
-                asset_type_override,
-            );
-            ctx.source_exts = source_exts.clone();
-            total_errors += process_raw(
+            process_raw(
                 &mut ctx,
                 other_paths,
                 compress_opts_ref,
                 audio_opts_ref,
-                &web,
+                &mut codegen_entries,
             )
             .await;
         }
 
-        // Image assets
-        if !image_paths.is_empty() {
-            let (svg_paths, raster_paths): (Vec<&PathBuf>, Vec<&PathBuf>) =
-                image_paths.iter().partition(|p| {
-                    p.extension()
-                        .and_then(|e| e.to_str())
-                        .map(|e| e.eq_ignore_ascii_case("svg"))
-                        .unwrap_or(false)
-                });
-            let svg_paths_owned: Vec<PathBuf> = svg_paths.into_iter().cloned().collect();
-            let raster_paths_owned: Vec<PathBuf> = raster_paths.into_iter().cloned().collect();
+        let (plain_images, pack_groups) =
+            group_packed_images(image_paths, &base_path, input.packable.unwrap_or(false));
 
-            let asset_type_override =
-                resolve_asset_type_override(input.asset_type.as_deref()).map(|s| s.to_string());
-            let mut ctx = SyncContext::new(
-                input_name,
-                &base_path,
-                &input.output_path,
-                target,
-                dry_run,
-                &creator,
-                &client,
-                &studio_sync,
-                &debug_sync,
-                &mut lockfile,
-                &mut studio_expected_files,
-                max_concurrent_uploads,
-                codegen.clone(),
-                asset_type_override,
-            );
-            ctx.source_exts = source_exts;
-
-            let errs = if input.packable.unwrap_or(false) {
-                // Packed: every image must be decoded up front for bin-packing
-                // and atlas compositing (decode concurrency is chunk-bounded in
-                // `pack::load_images`).
-                let uniform = if input.resolved_uniform_cells() {
-                    let fit = match pack::CellFit::parse(input.resolved_cell_fit()) {
-                        Ok(f) => f,
-                        Err(e) => {
-                            log!(warn, "Invalid cell_fit for \"{}\": {}", input_name, e);
-                            total_errors += 1;
-                            continue;
-                        }
-                    };
-                    Some(pack::UniformOptions {
-                        cell_size: input.cell_size.map(|c| c.dims()),
-                        fit,
-                    })
-                } else {
-                    None
-                };
-
-                // Rasterize SVGs in parallel (offloaded to blocking pool).
-                let svg_images: Vec<pack::InputImage> = {
-                    let base = base_path.clone();
-                    let svg_paths_vec = svg_paths_owned.clone();
-                    let svg_scale_opt = input.svg_scale;
-                    let base_path_str = base_path.to_string();
-                    // Shared `.tmeta` read cache so each directory's metadata file
-                    // is parsed once instead of once per SVG.
-                    let svg_scale_cache = std::sync::Arc::new(asset::new_svg_scale_cache());
-
-                    tokio::task::spawn_blocking(move || {
-                        use rayon::prelude::*;
-                        let svg_total = svg_paths_vec.len();
-                        let counter = std::sync::atomic::AtomicUsize::new(0);
-                        svg_paths_vec
-                            .par_iter()
-                            .filter_map(|path| {
-                                let data = std::fs::read(path).ok()?;
-                                let rel =
-                                    path.strip_prefix(&base).unwrap_or(path).to_string_lossy();
-                                let name = stem_name(&rel);
-                                // Compute effective SVG scale (reads .tmeta files)
-                                let dpi_factor = parse_dpi_suffix(&name).unwrap_or(1) as f32;
-                                let scale = asset::effective_svg_scale_for_path(
-                                    path,
-                                    &base_path_str,
-                                    svg_scale_opt,
-                                    &svg_scale_cache,
-                                ) * dpi_factor;
-                                // Rasterize straight to RGBA, skipping a PNG roundtrip.
-                                let image =
-                                    crate::core::assets::img::convert::svg_to_rgba(&data, scale)
-                                        .map_err(|e| {
-                                            clear_progress_line();
-                                            log!(
-                                                warn,
-                                                "Failed to rasterize \"{}\": {}",
-                                                path.display(),
-                                                e
-                                            );
-                                            e
-                                        })
-                                        .ok()?;
-                                let done =
-                                    counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-                                progress("Rasterizing", done, svg_total, &name);
-                                Some(pack::InputImage {
-                                    name: name.to_string(),
-                                    image,
-                                    source_hash: crate::core::postsync::lockfile::hash_bytes(&data),
-                                })
-                            })
-                            .collect()
-                    })
-                    .await
-                    .expect("spawn_blocking panicked")
-                };
-                crate::utils::trace::mark(&format!(
-                    "svg rasterized for input \"{}\" ({} images)",
-                    input_name,
-                    svg_images.len()
-                ));
-
-                let base_path_owned = base_path.to_string();
-                let mut images = match tokio::task::spawn_blocking(move || {
-                    pack::load_images(raster_paths_owned, &base_path_owned)
-                })
-                .await
-                .expect("spawn_blocking panicked")
-                {
-                    Ok(imgs) => imgs,
-                    Err(e) => {
-                        log!(warn, "Failed to load images for \"{}\": {}", input_name, e);
-                        total_errors += 1;
-                        continue;
-                    }
-                };
-                images.extend(svg_images);
-
-                if images.is_empty() {
-                    log!(
-                        warn,
-                        "No images could be loaded for \"{}\" — skipping",
-                        input_name
-                    );
-                    continue;
-                }
-
-                let sheet_meta = load_input_meta(&base_path);
-                process_packed(
-                    &mut ctx,
-                    &sheet_meta,
-                    images,
-                    compress_opts_ref,
-                    bleed,
-                    uniform.as_ref(),
-                    &web,
-                )
-                .await
-            } else {
-                // Individual: SVGs stay on disk and are rasterized lazily inside
-                // the processor (alongside the parallel decode/encode pass), so
-                // the first asset is written as soon as the first image is ready
-                // instead of after every SVG is rasterized.
-                process_individual(
-                    &mut ctx,
-                    svg_paths_owned,
-                    raster_paths_owned,
-                    compress_opts_ref,
-                    bleed,
-                    input.svg_scale,
-                    &web,
-                )
-                .await
-            };
-            total_errors += errs;
+        // Individual: SVGs stay on disk and are rasterized lazily inside the
+        // processor (alongside the parallel decode/encode pass), so the first
+        // asset is written as soon as the first image is ready instead of
+        // after every SVG is rasterized.
+        if !plain_images.is_empty() {
+            let (svg_paths, raster_paths) = split_svg_paths(plain_images);
+            process_individual(
+                &mut ctx,
+                svg_paths,
+                raster_paths,
+                compress_opts_ref,
+                bleed,
+                input.svg_scale,
+                &mut codegen_entries,
+            )
+            .await;
         }
+
+        // Packed: every image of a group must be decoded up front for
+        // bin-packing and atlas compositing (decode concurrency is
+        // chunk-bounded in `pack::load_images`).
+        if !pack_groups.is_empty() {
+            match resolve_uniform_options(input) {
+                Ok(uniform) => {
+                    for group in pack_groups {
+                        let images = match load_pack_images(
+                            group.paths,
+                            &base_path,
+                            input.svg_scale,
+                            input_name,
+                        )
+                        .await
+                        {
+                            Ok(images) if images.is_empty() => {
+                                log!(
+                                    warn,
+                                    "No images could be loaded for \"{}\" — skipping",
+                                    group.root.display()
+                                );
+                                module_complete = false;
+                                continue;
+                            }
+                            Ok(images) => images,
+                            Err(e) => {
+                                log!(
+                                    warn,
+                                    "Failed to load images for \"{}\": {}",
+                                    group.root.display(),
+                                    e
+                                );
+                                ctx.errors += 1;
+                                module_complete = false;
+                                continue;
+                            }
+                        };
+
+                        let sheet_meta = load_input_meta(&group.root.to_string_lossy());
+                        let sheet_base =
+                            sheet_base_name(&group.root, &base_path, input_name, &sheet_meta);
+                        process_packed(
+                            &mut ctx,
+                            &sheet_meta,
+                            &sheet_base,
+                            images,
+                            compress_opts_ref,
+                            bleed,
+                            uniform.as_ref(),
+                            &mut codegen_entries,
+                        )
+                        .await;
+                    }
+                }
+                Err(e) => {
+                    log!(warn, "Invalid cell_fit for \"{}\": {}", input_name, e);
+                    ctx.errors += 1;
+                    module_complete = false;
+                }
+            }
+        }
+
+        if module_complete {
+            write_codegen(&mut ctx, codegen_entries);
+        }
+        total_errors += ctx.errors;
     }
 
     if let Err(e) = lockfile.save() {

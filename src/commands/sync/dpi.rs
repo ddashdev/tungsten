@@ -8,7 +8,7 @@ use bytes::Bytes;
 use rayon::prelude::*;
 use tokio::task::JoinSet;
 
-use crate::core::assets::asset::{AssetKind, ImageFormat};
+use crate::core::assets::asset::{AssetKind, ImageFormat, directory_display_name};
 use crate::core::assets::img::alpha_bleed::alpha_bleed;
 use crate::core::assets::img::compress::{CompressOptions, maybe_compress_png};
 use crate::core::postsync::codegen::CodegenEntry;
@@ -109,6 +109,9 @@ pub async fn process_dpi_groups(
     let dry_run = ctx.dry_run;
 
     for (base_name, tasks) in by_base {
+        let display_base =
+            directory_display_name(&base_name, ctx.base_path).unwrap_or_else(|| base_name.clone());
+
         // v3 parent entry: `source_hash` of the 1x variant (or the first
         // available), variants land under `dpi` per scale.
         if !dry_run {
@@ -169,6 +172,8 @@ pub async fn process_dpi_groups(
                         scale
                     );
                     let base_clone = base_name.clone();
+                    let display_name = format!("{}@{}x", display_base, scale);
+                    super::dispatch::warn_long_display_name(&display_name);
                     let hash_clone = hash;
                     let creator_clone = ctx.creator.clone();
                     let asset_type_override = ctx.asset_type_override.clone();
@@ -178,7 +183,7 @@ pub async fn process_dpi_groups(
                         let id = c_arc
                             .upload(crate::api::upload::UploadParams {
                                 file_name,
-                                display_name: format!("{}@{}x", base_clone, scale),
+                                display_name,
                                 description: "Uploaded by Tungsten".to_string(),
                                 data: Bytes::from(bytes),
                                 kind: AssetKind::Image(ImageFormat::Png),

@@ -59,6 +59,53 @@ pub fn load_input_meta(base_path: &str) -> AssetMeta {
     AssetMeta::load_for(Path::new(base_path)).unwrap_or_default()
 }
 
+/// Images packed together into one directory's spritesheets.
+#[derive(Debug, PartialEq)]
+pub struct PackGroup {
+    /// The directory that turns packing on: one whose sidecar sets
+    /// `packable = true`, or the input's base when the input does.
+    pub root: PathBuf,
+    pub paths: Vec<PathBuf>,
+}
+
+/// Splits an input's images into those synced one by one and those packed.
+/// The nearest directory sidecar that sets `packable` decides for the images
+/// below it, and each directory that turns packing on gets its own sheets.
+/// Images no sidecar decides for follow the input's `packable`.
+pub fn group_packed_images(
+    paths: Vec<PathBuf>,
+    base_path: &str,
+    input_packable: bool,
+) -> (Vec<PathBuf>, Vec<PackGroup>) {
+    let mut roots: HashMap<PathBuf, Option<PathBuf>> = HashMap::new();
+    let mut groups: std::collections::BTreeMap<PathBuf, Vec<PathBuf>> = Default::default();
+    let mut plain = Vec::new();
+
+    for path in paths {
+        let dir = path.parent().unwrap_or_else(|| Path::new("")).to_path_buf();
+        let root = roots
+            .entry(dir)
+            .or_insert_with_key(|dir| {
+                match asset::DirectoryMeta::for_directory(dir, base_path).packable {
+                    Some((root, true)) => Some(root),
+                    Some((_, false)) => None,
+                    None => input_packable.then(|| PathBuf::from(base_path)),
+                }
+            })
+            .clone();
+        match root {
+            Some(root) => groups.entry(root).or_default().push(path),
+            None => plain.push(path),
+        }
+    }
+
+    let groups = groups
+        .into_iter()
+        .map(|(root, paths)| PackGroup { root, paths })
+        .collect();
+    (plain, groups)
+}
+
 /// The deepest directory that holds everything `pattern` can match: the text
 /// before the last `/` that precedes the first wildcard (`Assets/Anim*/**`
 /// -> `Assets`). Empty means the current directory. A pattern without
@@ -261,6 +308,68 @@ fn walk_sidecars(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn images_group_under_the_nearest_packable_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().join("Images");
+        let icons = base.join("UI").join("Icons");
+        let flags = icons.join("Flags");
+        let photos = icons.join("Photos");
+        for dir in [&flags, &photos] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(
+            base.join("UI").join("Icons.tmeta.toml"),
+            "packable = true\n",
+        )
+        .unwrap();
+        std::fs::write(icons.join("Photos.tmeta"), "packable = false\n").unwrap();
+
+        let background = base.join("Background.png");
+        let check = icons.join("Check.png");
+        let flag = flags.join("Co.png");
+        let photo = photos.join("Team.png");
+        let all = || {
+            vec![
+                background.clone(),
+                check.clone(),
+                flag.clone(),
+                photo.clone(),
+            ]
+        };
+        let base_text = base.to_string_lossy().into_owned();
+
+        let (plain, groups) = group_packed_images(all(), &base_text, false);
+        assert_eq!(plain, vec![background.clone(), photo.clone()]);
+        assert_eq!(
+            groups,
+            vec![PackGroup {
+                root: icons.clone(),
+                paths: vec![check.clone(), flag.clone()],
+            }]
+        );
+
+        let (plain, groups) = group_packed_images(all(), &base_text, true);
+        assert_eq!(
+            plain,
+            vec![photo],
+            "a directory can opt out of the input's packing"
+        );
+        assert_eq!(
+            groups,
+            vec![
+                PackGroup {
+                    root: base.clone(),
+                    paths: vec![background],
+                },
+                PackGroup {
+                    root: icons,
+                    paths: vec![check, flag],
+                },
+            ]
+        );
+    }
 
     /// Temp dir text with `/` separators, plus an input over `<root>/Anims`.
     fn setup(glob_tail: &str, web_toml: &str) -> (tempfile::TempDir, String, InputConfig) {

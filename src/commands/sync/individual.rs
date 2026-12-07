@@ -8,10 +8,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use anyhow::Result;
 use bytes::Bytes;
 use rayon::prelude::*;
-use relative_path::RelativePathBuf;
 
 use crate::core::assets::asset::{
-    AssetKind, AssetMeta, ImageFormat, SvgScaleCache, WebAsset, effective_svg_scale_for_path,
+    AssetKind, AssetMeta, ImageFormat, SvgScaleCache, effective_svg_scale_for_path,
     new_svg_scale_cache, stem_name,
 };
 use crate::core::assets::img::alpha_bleed::alpha_bleed;
@@ -22,7 +21,6 @@ use crate::core::postsync::lockfile::hash_bytes;
 use crate::log;
 use crate::utils::logger::{clear_progress_line, progress};
 
-use super::codegen_write::{seed_web_assets, write_codegen};
 use super::dispatch::{
     DispatchPhase, PendingAsset, SyncContext, collect_upload_results, dispatch_asset,
 };
@@ -258,19 +256,9 @@ pub async fn process_individual(
     compress_options: Option<&CompressOptions>,
     bleed: bool,
     svg_scale: Option<f32>,
-    web_assets: &HashMap<RelativePathBuf, WebAsset>,
+    codegen_entries: &mut Vec<CodegenEntry>,
 ) -> u32 {
     let base_path = ctx.base_path;
-
-    // Seed web assets into codegen entries first
-    let mut codegen_entries: Vec<CodegenEntry> = Vec::new();
-    seed_web_assets(
-        web_assets,
-        base_path,
-        ctx.codegen.strip_extension,
-        ctx.codegen.strip_whitespace,
-        &mut codegen_entries,
-    );
 
     // Pre-build name→path index for O(1) meta lookups inside the parallel map
     // (covers SVG paths and all raster files).
@@ -431,9 +419,7 @@ pub async fn process_individual(
             .await
             .expect("spawn_blocking panicked");
             match first_result {
-                Ok(Some(p)) => {
-                    dispatch_plain(p, &asset_type_override, &mut phase, &mut codegen_entries)
-                }
+                Ok(Some(p)) => dispatch_plain(p, &asset_type_override, &mut phase, codegen_entries),
                 Ok(None) => {}
                 Err(e) => {
                     clear_progress_line();
@@ -475,9 +461,7 @@ pub async fn process_individual(
 
         for result in pending_results {
             match result {
-                Ok(Some(p)) => {
-                    dispatch_plain(p, &asset_type_override, &mut phase, &mut codegen_entries)
-                }
+                Ok(Some(p)) => dispatch_plain(p, &asset_type_override, &mut phase, codegen_entries),
                 Ok(None) => {}
                 Err(e) => {
                     clear_progress_line();
@@ -490,20 +474,13 @@ pub async fn process_individual(
             "images processed for input \"{}\" ({} plain)",
             input_name, plain_count
         ));
-        collect_upload_results(&mut phase, &mut codegen_entries).await;
+        collect_upload_results(&mut phase, codegen_entries).await;
     }
 
     // DPI groups: encode/upload/copy + codegen via the shared processor.
     // Produces exactly one `dpi_group` entry per base name.
-    ctx.errors += process_dpi_groups(
-        ctx,
-        dpi_groups,
-        bleed,
-        compress_options,
-        &mut codegen_entries,
-    )
-    .await;
+    ctx.errors +=
+        process_dpi_groups(ctx, dpi_groups, bleed, compress_options, codegen_entries).await;
 
-    write_codegen(ctx, codegen_entries);
     ctx.errors
 }

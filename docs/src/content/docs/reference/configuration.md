@@ -211,7 +211,8 @@ Every sidecar can also be named with a `.tmeta.toml` extension (e.g. `icon.png.t
 
 | Field         | Type     | Description                                                                                           |
 | ------------- | -------- | ----------------------------------------------------------------------------------------------------- |
-| `name`        | `string` | Overrides the display name sent to Roblox.                                                            |
+| `name`        | `string` | Overrides the display name sent to Roblox. On a directory, replaces the path up to that directory for everything below it. |
 | `description` | `string` | Overrides the description sent to Roblox.                                                             |
 | `type`        | `string` | Overrides the asset type sent to Roblox. `"auto"` derives it from the file kind. For `.rbxm`/`.rbxmx` files, `"animation"` or `"model"` pins the type without parsing DOM. Takes precedence over the input-level `type`. |
 | `svg_scale`   | `number` | Overrides the rasterization scale multiplier for SVGs in this file or directory.                      |
+| `packable`    | `boolean` | Directory sidecars only. Packs the images below the directory into its own spritesheets, or takes them out of packing. |

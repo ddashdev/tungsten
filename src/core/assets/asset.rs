@@ -256,6 +256,14 @@ pub struct AssetMeta {
     /// that directory. Merged into the input's `[inputs.<name>.web]`.
     #[serde(default)]
     pub web: HashMap<relative_path::RelativePathBuf, WebAsset>,
+    /// Directory sidecars only: `true` packs the images in the directory and
+    /// its nested directories into the directory's own spritesheets, `false`
+    /// takes them out of an outer directory's or the input's packing.
+    pub packable: Option<bool>,
+    /// The display name the directories above the asset give it. Filled in
+    /// by [`Self::load_for_asset`], never read from the sidecar.
+    #[serde(skip)]
+    directory_name: Option<String>,
 }
 
 impl AssetMeta {
@@ -275,15 +283,25 @@ impl AssetMeta {
         }
     }
 
-    /// [`Self::load_for`], with `type` inherited from the nearest directory
-    /// sidecar between the asset and the input's `base_path` (inclusive) when
-    /// the asset's own sidecar doesn't set one. A nearer `type = "auto"`
-    /// stops the search, so it resets an outer directory's type.
+    /// [`Self::load_for`], plus what the directory sidecars between the asset
+    /// and the input's `base_path` (inclusive) decide for it: `type` when the
+    /// asset's own sidecar doesn't set one, and the display name used when it
+    /// doesn't set `name`. A nearer `type = "auto"` stops the search, so it
+    /// resets an outer directory's type.
     pub fn load_for_asset(asset_path: &Path, base_path: &str) -> Result<Self> {
         let mut meta = Self::load_for(asset_path)?;
+        let directories = DirectoryMeta::for_directory(
+            asset_path.parent().unwrap_or_else(|| Path::new("")),
+            base_path,
+        );
         if meta.asset_type.is_none() {
-            meta.asset_type = inherited_asset_type(asset_path, base_path);
+            meta.asset_type = directories.asset_type.clone();
         }
+        let leaf = asset_path
+            .file_stem()
+            .map(|stem| stem.to_string_lossy())
+            .unwrap_or_default();
+        meta.directory_name = directories.display_name(&leaf);
         Ok(meta)
     }
 
@@ -296,9 +314,13 @@ impl AssetMeta {
             .with_context(|| format!("Failed to parse \"{}\"", meta_path.display()))
     }
 
-    /// Final display name
+    /// Final display name: the asset's own `name`, then the one a renamed
+    /// directory above it gives it, then `fallback`.
     pub fn resolve_name<'a>(&'a self, fallback: &'a str) -> &'a str {
-        self.name.as_deref().unwrap_or(fallback)
+        self.name
+            .as_deref()
+            .or(self.directory_name.as_deref())
+            .unwrap_or(fallback)
     }
 
     /// Final description
@@ -340,27 +362,84 @@ impl AssetMeta {
     }
 }
 
-/// The `type` of the nearest directory sidecar above `asset_path`, walking up
-/// to and including the input's `base_path` (whose sidecar sits beside it).
+/// What the directory sidecars above an asset decide for it. Each field comes
+/// from the nearest directory that sets it, from the asset's own directory up
+/// to and including the input's base (whose sidecar sits beside it).
 /// Unreadable sidecars are skipped; web asset collection already warns about
 /// them.
-fn inherited_asset_type(asset_path: &Path, base_path: &str) -> Option<String> {
-    let base = Path::new(base_path);
-    for dir in asset_path.ancestors().skip(1) {
-        if dir.as_os_str().is_empty() || !dir.starts_with(base) {
-            break;
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct DirectoryMeta {
+    pub asset_type: Option<String>,
+    /// The nearest renamed directory's `name` followed by the directories
+    /// between it and the asset (`Icons/Shop`). Empty when that `name` is
+    /// empty and the asset sits directly in the directory.
+    pub name_prefix: Option<String>,
+    /// The nearest directory that sets `packable`, and its value.
+    pub packable: Option<(PathBuf, bool)>,
+}
+
+impl DirectoryMeta {
+    pub fn for_directory(dir: &Path, base_path: &str) -> Self {
+        let base = Path::new(base_path);
+        let mut found = Self::default();
+        let mut below: Vec<String> = Vec::new();
+
+        for current in dir.ancestors() {
+            if current.as_os_str().is_empty() || !current.starts_with(base) {
+                break;
+            }
+            if let Some(meta) =
+                find_meta_file(current).and_then(|meta_path| AssetMeta::load_file(&meta_path).ok())
+            {
+                if found.asset_type.is_none() {
+                    found.asset_type = meta.asset_type;
+                }
+                if found.name_prefix.is_none()
+                    && let Some(name) = meta.name
+                {
+                    let parts: Vec<&str> = std::iter::once(name.as_str())
+                        .filter(|name| !name.is_empty())
+                        .chain(below.iter().rev().map(String::as_str))
+                        .collect();
+                    found.name_prefix = Some(parts.join("/"));
+                }
+                if found.packable.is_none()
+                    && let Some(packable) = meta.packable
+                {
+                    found.packable = Some((current.to_path_buf(), packable));
+                }
+            }
+            if current == base {
+                break;
+            }
+            match current.file_name() {
+                Some(segment) => below.push(segment.to_string_lossy().into_owned()),
+                None => break,
+            }
         }
-        let asset_type = find_meta_file(dir)
-            .and_then(|meta_path| AssetMeta::load_file(&meta_path).ok())
-            .and_then(|meta| meta.asset_type);
-        if asset_type.is_some() {
-            return asset_type;
-        }
-        if dir == base {
-            break;
-        }
+
+        found
     }
-    None
+
+    /// `leaf` under the nearest renamed directory, or `None` when no
+    /// directory above it sets `name`.
+    pub fn display_name(&self, leaf: &str) -> Option<String> {
+        self.name_prefix.as_ref().map(|prefix| {
+            if prefix.is_empty() {
+                leaf.to_string()
+            } else {
+                format!("{prefix}/{leaf}")
+            }
+        })
+    }
+}
+
+/// [`DirectoryMeta::display_name`] for an asset known only by its `name`: its
+/// path relative to the input's `base_path`, without the extension.
+pub fn directory_display_name(name: &str, base_path: &str) -> Option<String> {
+    let path = Path::new(base_path).join(name);
+    let leaf = path.file_name()?.to_string_lossy().into_owned();
+    DirectoryMeta::for_directory(path.parent()?, base_path).display_name(&leaf)
 }
 
 // SVG scale resolution from `.tmeta` sidecars
@@ -551,6 +630,124 @@ mod tests {
             load(left.join("Shoot.rbxm")).pinned_model_kind(),
             None,
             "the asset's own sidecar wins over directories"
+        );
+    }
+
+    /// `Assets/Images/UI/Windows/GenericWindow/TitleBar/CloseButtonOverlay.png`
+    /// under the base `Assets/Images`, with one sidecar per `(directory, toml)`.
+    fn window_asset(sidecars: &[(&str, &str)]) -> (tempfile::TempDir, PathBuf, String) {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().join("Assets").join("Images");
+        let title_bar = base
+            .join("UI")
+            .join("Windows")
+            .join("GenericWindow")
+            .join("TitleBar");
+        std::fs::create_dir_all(&title_bar).unwrap();
+        let asset = title_bar.join("CloseButtonOverlay.png");
+        std::fs::write(&asset, b"png").unwrap();
+        for (directory, toml) in sidecars {
+            let target = if directory.is_empty() {
+                base.clone()
+            } else {
+                base.join(directory)
+            };
+            std::fs::write(format!("{}.tmeta.toml", target.display()), toml).unwrap();
+        }
+        let base_text = base.to_string_lossy().into_owned();
+        (tmp, asset, base_text)
+    }
+
+    const WINDOW_ASSET_NAME: &str = "UI/Windows/GenericWindow/TitleBar/CloseButtonOverlay";
+
+    fn display_name(asset: &Path, base: &str) -> String {
+        AssetMeta::load_for_asset(asset, base)
+            .unwrap()
+            .resolve_name(WINDOW_ASSET_NAME)
+            .to_string()
+    }
+
+    #[test]
+    fn asset_without_renamed_directories_keeps_its_path_name() {
+        let (_tmp, asset, base) = window_asset(&[("UI", "type = \"Image\"\n")]);
+        assert_eq!(display_name(&asset, &base), WINDOW_ASSET_NAME);
+        assert_eq!(directory_display_name(WINDOW_ASSET_NAME, &base), None);
+    }
+
+    #[test]
+    fn renamed_directory_replaces_the_path_up_to_it() {
+        let (_tmp, asset, base) =
+            window_asset(&[("UI/Windows/GenericWindow", "name = \"Window\"\n")]);
+        assert_eq!(
+            display_name(&asset, &base),
+            "Window/TitleBar/CloseButtonOverlay"
+        );
+        assert_eq!(
+            directory_display_name(WINDOW_ASSET_NAME, &base).as_deref(),
+            Some("Window/TitleBar/CloseButtonOverlay"),
+            "assets known only by name resolve the same way"
+        );
+    }
+
+    #[test]
+    fn nearest_renamed_directory_wins() {
+        let (_tmp, asset, base) = window_asset(&[
+            ("UI", "name = \"Interface\"\n"),
+            ("UI/Windows/GenericWindow/TitleBar", "name = \"Bar\"\n"),
+        ]);
+        assert_eq!(display_name(&asset, &base), "Bar/CloseButtonOverlay");
+    }
+
+    #[test]
+    fn empty_directory_name_drops_the_path_up_to_it() {
+        let (_tmp, asset, base) = window_asset(&[("UI/Windows", "name = \"\"\n")]);
+        assert_eq!(
+            display_name(&asset, &base),
+            "GenericWindow/TitleBar/CloseButtonOverlay"
+        );
+    }
+
+    #[test]
+    fn input_base_sidecar_can_rename_too() {
+        let (_tmp, asset, base) = window_asset(&[("", "name = \"Img\"\n")]);
+        assert_eq!(
+            display_name(&asset, &base),
+            format!("Img/{WINDOW_ASSET_NAME}")
+        );
+    }
+
+    #[test]
+    fn asset_sidecar_name_wins_over_directories() {
+        let (_tmp, asset, base) = window_asset(&[("UI", "name = \"Interface\"\n")]);
+        std::fs::write(
+            format!("{}.tmeta", asset.display()),
+            "name = \"Close Overlay\"\n",
+        )
+        .unwrap();
+        assert_eq!(display_name(&asset, &base), "Close Overlay");
+    }
+
+    #[test]
+    fn nearest_directory_decides_packing() {
+        let (_tmp, asset, base) = window_asset(&[
+            ("UI", "packable = true\n"),
+            ("UI/Windows/GenericWindow", "packable = false\n"),
+        ]);
+        let base_path = Path::new(&base);
+
+        let title_bar = DirectoryMeta::for_directory(asset.parent().unwrap(), &base);
+        assert_eq!(
+            title_bar.packable,
+            Some((
+                base_path.join("UI").join("Windows").join("GenericWindow"),
+                false
+            ))
+        );
+        let windows = DirectoryMeta::for_directory(&base_path.join("UI").join("Windows"), &base);
+        assert_eq!(windows.packable, Some((base_path.join("UI"), true)));
+        assert_eq!(
+            DirectoryMeta::for_directory(base_path, &base).packable,
+            None
         );
     }
 

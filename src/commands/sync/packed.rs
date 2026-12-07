@@ -1,19 +1,15 @@
 //! Spritesheet packing: bin-packs images into sheets, composites, and dispatches the result.
 
-use std::collections::HashMap;
-
 use anyhow::{Context, Result};
 use bytes::Bytes;
 use rayon::prelude::*;
-use relative_path::RelativePathBuf;
 
 use super::Target;
-use super::codegen_write::{seed_web_assets, write_codegen};
 use super::dispatch::{SyncContext, copy_to_debug, copy_to_studio};
 use super::dpi;
 use super::dpi_groups::group_dpi_variants;
 use crate::api::upload::UploadParams;
-use crate::core::assets::asset::{AssetKind, AssetMeta, ImageFormat, WebAsset};
+use crate::core::assets::asset::{AssetKind, AssetMeta, ImageFormat};
 use crate::core::assets::img::alpha_bleed::alpha_bleed;
 use crate::core::assets::img::compress::{CompressOptions, maybe_compress_png};
 use crate::core::assets::img::convert::encode_png;
@@ -23,23 +19,21 @@ use crate::core::postsync::lockfile::hash_bytes;
 use crate::log;
 use crate::utils::logger::{clear_progress_line, progress};
 
+/// Packs `images` into spritesheets numbered under `sheet_base` and appends
+/// their sprites to `codegen_entries`. The caller writes the module.
+#[allow(clippy::too_many_arguments)]
 pub async fn process_packed(
     ctx: &mut SyncContext<'_>,
     sheet_meta: &AssetMeta,
+    sheet_base: &str,
     images: Vec<pack::InputImage>,
     compress_options: Option<&CompressOptions>,
     bleed: bool,
     uniform: Option<&pack::UniformOptions>,
-    web_assets: &HashMap<RelativePathBuf, WebAsset>,
+    codegen_entries: &mut Vec<CodegenEntry>,
 ) -> u32 {
     let input_name = ctx.input_name;
-    let base_path = ctx.base_path;
 
-    let sheet_base = sheet_meta
-        .name
-        .as_deref()
-        .map(|n| n.to_string())
-        .unwrap_or_else(|| format!("tungsten_{}", input_name));
     let sheet_description = sheet_meta
         .description
         .as_deref()
@@ -47,27 +41,11 @@ pub async fn process_packed(
         .to_string();
 
     let (dpi_groups, plain_images) = group_dpi_variants(images);
-    let mut codegen_entries: Vec<CodegenEntry> = Vec::new();
-
-    // Seed web assets into codegen entries
-    seed_web_assets(
-        web_assets,
-        base_path,
-        ctx.codegen.strip_extension,
-        ctx.codegen.strip_whitespace,
-        &mut codegen_entries,
-    );
 
     // DPI groups - process as individual per-variant uploads/copies instead of
     // waitlisting them. Each base emits exactly one `dpi_group` codegen entry.
-    ctx.errors += dpi::process_dpi_groups(
-        ctx,
-        dpi_groups,
-        bleed,
-        compress_options,
-        &mut codegen_entries,
-    )
-    .await;
+    ctx.errors +=
+        dpi::process_dpi_groups(ctx, dpi_groups, bleed, compress_options, codegen_entries).await;
 
     // Plain images - continue with normal packing and processing
     if !plain_images.is_empty() {
@@ -84,7 +62,6 @@ pub async fn process_packed(
                 clear_progress_line();
                 log!(warn, "Failed to pack images for \"{}\": {}", input_name, e);
                 ctx.errors += 1;
-                write_codegen(ctx, codegen_entries);
                 return ctx.errors;
             }
         };
@@ -202,7 +179,6 @@ pub async fn process_packed(
         }
     }
 
-    write_codegen(ctx, codegen_entries);
     ctx.errors
 }
 
@@ -311,19 +287,21 @@ mod tests {
             &mut expected,
         );
         ctx.output_path = output_path.to_str().unwrap();
-        let web_assets = HashMap::new();
+        let mut codegen_entries = Vec::new();
 
         let errors = tokio::runtime::Runtime::new()
             .unwrap()
             .block_on(process_packed(
                 &mut ctx,
                 &AssetMeta::default(),
+                "tungsten_icons",
                 images,
                 None,
                 false,
                 None,
-                &web_assets,
+                &mut codegen_entries,
             ));
+        crate::commands::sync::codegen_write::write_codegen(&mut ctx, codegen_entries);
 
         assert_eq!(errors, 0);
         let generated = std::fs::read_to_string(output_path).unwrap();

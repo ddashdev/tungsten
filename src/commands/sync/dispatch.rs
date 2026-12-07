@@ -147,6 +147,24 @@ pub fn copy_to_debug(ctx: &mut SyncContext, rel: &str, bytes: &[u8]) -> Result<(
     Ok(())
 }
 
+/// Open Cloud rejects longer display names, and one rejected upload cancels
+/// every other upload in the run.
+const MAX_DISPLAY_NAME_LENGTH: usize = 50;
+
+pub fn warn_long_display_name(display_name: &str) {
+    let length = display_name.chars().count();
+    if length > MAX_DISPLAY_NAME_LENGTH {
+        clear_progress_line();
+        log!(
+            warn,
+            "Display name \"{}\" is {} characters and Roblox rejects names over {}; set a shorter `name` in a sidecar for the asset or one of its directories",
+            display_name,
+            length,
+            MAX_DISPLAY_NAME_LENGTH
+        );
+    }
+}
+
 /// A fully-prepared asset ready for the target dispatch step. Each sync mode
 /// (`individual`, `raw`) is only responsible for building these; the unified
 /// dispatcher below handles dry-run, cache checks, Studio/Debug copies and
@@ -279,6 +297,10 @@ pub fn dispatch_asset(
         .entry(phase.ctx.input_name, &asset.name)
         .filter(|e| e.source_hash == asset.source_hash)
         .and_then(|e| e.id);
+
+    if phase.ctx.target == Target::Cloud && cached_id.is_none() {
+        warn_long_display_name(&asset.display_name);
+    }
 
     if !phase.ctx.dry_run {
         let input = phase.ctx.input_name;
