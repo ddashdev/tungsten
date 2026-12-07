@@ -66,7 +66,7 @@ impl AssetKind {
     /// The string Roblox's asset API expects for `assetType`.
     pub fn api_type(&self) -> &'static str {
         match self {
-            AssetKind::Image(_) | AssetKind::Svg => "Decal",
+            AssetKind::Image(_) | AssetKind::Svg => "Image",
             AssetKind::Audio(_) => "Audio",
             AssetKind::Model(_) => "Model",
             AssetKind::Animation => "Animation",
@@ -766,7 +766,8 @@ mod tests {
 
     #[test]
     fn test_svg_api_type_and_mime() {
-        assert_eq!(AssetKind::Svg.api_type(), "Decal");
+        assert_eq!(AssetKind::Svg.api_type(), "Image");
+        assert_eq!(AssetKind::Image(ImageFormat::Png).api_type(), "Image");
         assert_eq!(AssetKind::Svg.mime(), "image/png");
     }
 

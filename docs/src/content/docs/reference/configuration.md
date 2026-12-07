@@ -129,7 +129,7 @@ Defines a set of assets to sync. You can define as many input blocks as you need
 | --------------- | ------------------------ | ----------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
 | `path`          | `string`                 | *required*  | A glob pattern pointing to the assets to sync.                                                                                              |
 | `output_path`   | `string`                 | *required*  | Where Tungsten writes the generated Luau file.                                                                                              |
-| `type`          | `string`                 | *auto*      | Overrides the Roblox asset type (e.g., `"decal"`, `"audio"`, `"model"`). If omitted, inferred from file format or structure.              |
+| `type`          | `string`                 | *auto*      | Overrides the Roblox asset type (e.g., `"Decal"`, `"Audio"`, `"Model"`). If omitted, inferred from the file: images upload as `Image`, so set `"Decal"` to get decals.              |
 | `packable`      | `boolean`                | `false`     | Whether to pack matched images/SVGs into a spritesheet before uploading.                                                                   |
 | `uniform_cells` | `boolean`                | `true`      | When `packable = true`, pack onto a uniform cell grid rather than bin-packing.                                                              |
 | `cell_size`     | `number` or `[u32, u32]` | *auto*      | Square cell dimension (e.g. `64`) or rectangular `[width, height]` for uniform packing. Defaults to max sprite dimensions across the input.|
